@@ -151,7 +151,12 @@ pub fn run(handle: RunnerHandle, initial_table: BindingTable) -> anyhow::Result<
     // --- 定时器：每 2 秒刷新 header 状态 + pause label ---
     gtk::glib::timeout_add_local(Duration::from_secs(2), move || {
         if let Ok(st) = state_for_refresh.read() {
-            let status = if st.paused { "已暂停" } else { "运行中" };
+            let status = match (st.paused, st.degraded) {
+                (true, _) => "已暂停",
+                // 托盘图标照常显示，必须明确告知用户此时快捷键并未被接管。
+                (false, true) => "未生效（未接管键盘，见日志）",
+                (false, false) => "运行中",
+            };
             let dry_suffix = if st.dry_run { " (dry-run)" } else { "" };
             header_for_refresh.set_text(format!(
                 "MacCtrl — {status}{dry_suffix} · {} 键盘 · {}/{} 绑定",

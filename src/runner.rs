@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use evdev::{AttributeSet, Device, EventType, KeyCode};
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 
 use crate::binding::{BindingTable, Mode};
 use crate::config::Config;
 use crate::device;
+use crate::device::INPUT_GROUP_HINT;
 use crate::focus::FocusProbe;
 use crate::inject::Sink;
 use crate::state::{Ev, Machine};
@@ -24,6 +25,76 @@ pub struct RuntimeState {
     pub dry_run: bool,
     pub enabled_bindings: usize,
     pub total_bindings: usize,
+    /// 未生效：拿不到键盘或没有可用的注入通道，所有快捷键保持系统原有行为。
+    pub degraded: bool,
+}
+
+/// 启动自检结论：说明为什么 MacCtrl 接管不到键盘，供日志与测试共用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupIssue {
+    /// 有输入设备因权限不足打不开，键盘很可能就在其中。
+    KeyboardPermission { denied: Vec<PathBuf> },
+    /// 没有任何因权限被拒的设备，只是暂时没有匹配的键盘。
+    NoKeyboard,
+    /// /dev/uinput 不可写，无法注入按键。
+    InjectUnavailable(String),
+}
+
+impl StartupIssue {
+    /// 是否属于需要用户处理的配置问题（否则只是等待热插拔）。
+    pub fn needs_user_action(&self) -> bool {
+        !matches!(self, StartupIssue::NoKeyboard)
+    }
+
+    /// 面向用户的说明：先说现象与原因，再给出修复命令。
+    pub fn message(&self) -> String {
+        match self {
+            StartupIssue::KeyboardPermission { denied } => {
+                let shown: Vec<String> = denied
+                    .iter()
+                    .take(5)
+                    .map(|p| p.display().to_string())
+                    .collect();
+                let more = denied.len().saturating_sub(shown.len());
+                format!(
+                    "有 {} 个输入设备因权限不足无法打开（{}{}），键盘很可能在其中。\
+                     MacCtrl 尚未接管任何键盘，所有快捷键保持系统原有行为。\n{INPUT_GROUP_HINT}",
+                    denied.len(),
+                    shown.join(", "),
+                    if more > 0 {
+                        format!(" 等 {more} 个")
+                    } else {
+                        String::new()
+                    }
+                )
+            }
+            StartupIssue::NoKeyboard => "未发现可用键盘，等待热插拔（每 2 秒重扫）".to_string(),
+            StartupIssue::InjectUnavailable(err) => {
+                format!(
+                    "创建虚拟输入设备失败: {err}。\n\
+                     无法写入 /dev/uinput，MacCtrl 不能注入按键，因此不会接管键盘\
+                     （否则按键会被吞掉导致键盘失灵）。\n{INPUT_GROUP_HINT}"
+                )
+            }
+        }
+    }
+}
+
+/// 没有可用的注入通道时绝不抓取键盘：抓取后事件只能被丢弃，会让键盘完全失灵。
+pub fn should_grab(dry_run: bool, inject_available: bool) -> bool {
+    !dry_run && inject_available
+}
+
+/// 键盘为空时的自检：有被权限拒绝的设备时按权限问题处理，否则只是等待热插拔。
+pub fn keyboard_issue(found: usize, denied: Vec<PathBuf>) -> Option<StartupIssue> {
+    if found > 0 {
+        return None;
+    }
+    if denied.is_empty() {
+        Some(StartupIssue::NoKeyboard)
+    } else {
+        Some(StartupIssue::KeyboardPermission { denied })
+    }
 }
 
 #[derive(Debug)]
@@ -93,13 +164,22 @@ fn run_loop_inner(table: BindingTable, config: Config, dry_run: bool, tray: Opti
     let exclude = Arc::new(config.device.exclude_patterns.clone());
 
     let keyboards = collect_keyboards(&include, &exclude);
-    if keyboards.is_empty() {
-        warn!("未发现可用键盘，等待热插拔（每 2 秒重扫）");
+    // 启动自检：evdev::enumerate 会静默跳过无权限的设备，这里区分"没键盘"与"没权限"。
+    if let Some(issue) = keyboard_issue(
+        keyboards.len(),
+        device::permission_denied_devices(Path::new("/dev/input")),
+    ) {
+        if issue.needs_user_action() {
+            error!("{}", issue.message());
+        } else {
+            warn!("{}", issue.message());
+        }
     }
 
-    let sink = if dry_run {
+    // inject_available 表示是否真的有 uinput 可以注入；dry-run 与创建失败时都为 false。
+    let (sink, inject_available) = if dry_run {
         info!("dry-run 模式：被动读取设备，不抓取、不注入");
-        Arc::new(Mutex::new(Sink::dry()))
+        (Sink::dry(), false)
     } else {
         // 虚拟设备需声明所有可能注入的按键，包括各绑定里的修饰键。
         let mut keys = AttributeSet::<KeyCode>::new();
@@ -114,13 +194,18 @@ fn run_loop_inner(table: BindingTable, config: Config, dry_run: bool, tray: Opti
             keys.insert(k);
         }
         match Sink::real(&keys) {
-            Ok(s) => Arc::new(Mutex::new(s)),
+            Ok(s) => (s, true),
             Err(e) => {
-                warn!("创建虚拟输入设备失败: {e}；将以 dry-run 方式继续");
-                Arc::new(Mutex::new(Sink::dry()))
+                // 不以 dry-run 方式"继续接管"：没有注入通道时抓取键盘会吞掉全部按键。
+                error!(
+                    "{}",
+                    StartupIssue::InjectUnavailable(e.to_string()).message()
+                );
+                (Sink::dry(), false)
             }
         }
     };
+    let sink = Arc::new(Mutex::new(sink));
 
     let stop = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
@@ -142,7 +227,7 @@ fn run_loop_inner(table: BindingTable, config: Config, dry_run: bool, tray: Opti
                 sink.clone(),
                 stop.clone(),
                 paused.clone(),
-                !dry_run,
+                should_grab(dry_run, inject_available),
             ),
         );
     }
@@ -208,6 +293,7 @@ fn run_loop_inner(table: BindingTable, config: Config, dry_run: bool, tray: Opti
             if let Ok(mut s) = state.write() {
                 s.paused = paused.load(Ordering::Relaxed);
                 s.active_keyboards = running.len();
+                s.degraded = !should_grab(dry_run, inject_available) || running.is_empty();
             }
         }
 
@@ -225,7 +311,7 @@ fn run_loop_inner(table: BindingTable, config: Config, dry_run: bool, tray: Opti
                         sink.clone(),
                         stop.clone(),
                         paused.clone(),
-                        !dry_run,
+                        should_grab(dry_run, inject_available),
                     ),
                 );
             }
@@ -360,8 +446,61 @@ mod tests {
         let s = RuntimeState::default();
         assert!(!s.paused);
         assert!(!s.dry_run);
+        assert!(!s.degraded);
         assert_eq!(s.active_keyboards, 0);
         assert_eq!(s.enabled_bindings, 0);
         assert_eq!(s.total_bindings, 0);
+    }
+
+    fn denied(n: usize) -> Vec<PathBuf> {
+        (0..n)
+            .map(|i| PathBuf::from(format!("/dev/input/event{i}")))
+            .collect()
+    }
+
+    #[test]
+    fn keyboards_found_means_no_issue() {
+        assert_eq!(keyboard_issue(1, denied(2)), None);
+    }
+
+    #[test]
+    fn no_keyboard_without_denied_devices_waits_for_hotplug() {
+        let issue = keyboard_issue(0, vec![]).unwrap();
+        assert_eq!(issue, StartupIssue::NoKeyboard);
+        assert!(!issue.needs_user_action());
+        assert!(issue.message().contains("热插拔"));
+    }
+
+    #[test]
+    fn denied_devices_are_reported_as_permission_problem() {
+        let issue = keyboard_issue(0, denied(7)).unwrap();
+        assert!(issue.needs_user_action());
+        let msg = issue.message();
+        assert!(msg.contains("7 个输入设备"), "{msg}");
+        assert!(msg.contains("/dev/input/event0"), "{msg}");
+        // 最多列出 5 个路径，其余汇总，避免日志过长
+        assert!(!msg.contains("/dev/input/event5"), "{msg}");
+        assert!(msg.contains("input"), "{msg}");
+        assert!(msg.contains("尚未接管任何键盘"), "{msg}");
+    }
+
+    #[test]
+    fn inject_failure_message_explains_why_keyboard_is_not_grabbed() {
+        let issue = StartupIssue::InjectUnavailable("权限不够 (os error 13)".to_string());
+        assert!(issue.needs_user_action());
+        let msg = issue.message();
+        assert!(msg.contains("os error 13"), "{msg}");
+        assert!(msg.contains("不会接管键盘"), "{msg}");
+        assert!(msg.contains("usermod -aG input"), "{msg}");
+    }
+
+    #[test]
+    fn keyboard_is_never_grabbed_without_injection_channel() {
+        assert!(should_grab(false, true));
+        // --dry-run：只观察
+        assert!(!should_grab(true, true));
+        // uinput 不可用：抓取会让键盘失灵，必须保持被动
+        assert!(!should_grab(false, false));
+        assert!(!should_grab(true, false));
     }
 }
