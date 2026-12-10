@@ -7,10 +7,11 @@
 - **托盘 + 应用入口**：托盘菜单提供暂停/继续、重载配置、查看绑定、打开配置、退出；桌面应用列表里点击图标即可启动，已在运行时不会重复启动
 - **可逐项开关**：内置 60 项快捷键目录，35 项默认开启、25 项默认关闭（避免遮蔽桌面快捷键），配置文件可单独覆盖
 - **退出即释放**：进程退出或崩溃时自动释放全部键盘抓取，不留卡键
+- **权限自检**：没有 `input` 组权限、接管不到键盘时，启动日志给出修复命令，托盘显示"未生效"，不会带着"运行中"的假象空转
 
 环境要求：仅支持 X11（`$XDG_SESSION_TYPE=x11`），需要 `input` 组权限与可写的 `/dev/uinput`；Wayland 不支持。
 
-![版本](https://img.shields.io/badge/version-1.0.2-brightgreen) ![平台](https://img.shields.io/badge/platform-linux%20%7C%20x11-lightgrey) ![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
+![版本](https://img.shields.io/badge/version-1.1.0-brightgreen) ![平台](https://img.shields.io/badge/platform-linux%20%7C%20x11-lightgrey) ![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 
 ## 快速安装
 
@@ -22,7 +23,7 @@ sudo usermod -aG input "$USER"
 sudo udevadm control --reload-rules && sudo udevadm trigger
 
 # 安装 deb
-sudo dpkg -i macctrl_1.0.2-1_amd64.deb
+sudo dpkg -i macctrl_1.1.0-1_amd64.deb
 
 # 重新登录后启用服务
 systemctl --user enable --now macctrl
@@ -124,6 +125,29 @@ macctrl [OPTIONS]
   -h, --help                帮助
   -V, --version             版本
 ```
+
+## 排障
+
+**按 `Cmd+V` / `Cmd+C` 等没有效果，系统的 Super 组合照常触发**（例如 deepin 上 `Win+V` 弹出剪贴板而不是粘贴）：说明 MacCtrl 没有接管键盘，快捷键仍由桌面环境处理。查看日志：
+
+```bash
+journalctl --user -u macctrl -n 30
+```
+
+| 日志 | 原因 | 处理 |
+| --- | --- | --- |
+| `有 N 个输入设备因权限不足无法打开` | 当前用户不在 `input` 组，读不了键盘 | `sudo usermod -aG input "$USER"`，然后**重新登录** |
+| `创建虚拟输入设备失败: 权限不够` | `/dev/uinput` 不可写，无法注入按键 | 同上，并执行 `sudo udevadm control --reload-rules && sudo udevadm trigger` |
+| `已接管键盘: …` | 正常 | — |
+
+托盘菜单标题显示"未生效"即表示处于上述状态。没有注入通道时 MacCtrl 不会抓取键盘，否则按键会被吞掉导致键盘失灵。
+
+- **与系统快捷键的关系**：MacCtrl 在内核 evdev 层拦截，早于桌面环境的快捷键。被映射的 Super 组合（如 deepin 剪贴板的 `Win+V`）不再触发系统功能；想保留某个系统快捷键，在配置里关闭对应绑定，例如：
+
+  ```toml
+  [bindings.cmd-v]
+  enabled = false
+  ```
 
 ## 工作原理
 

@@ -35,6 +35,10 @@ pub fn is_terminal_title(title: &str, patterns: &[String]) -> bool {
 /// Java 应用（如 FinalShell、IDEA）的 WM_CLASS 统一是 `java-lang-Thread`，
 /// 只能靠标题关键字区分，因此标题作为 WM_CLASS 之外的补充判据。
 /// 无法确定窗口类型时按终端处理（fail-safe）。
+///
+/// 运行时的判定走 `FocusProbe::classify`（沿父链查找）；此函数仅保留给单元测试，
+/// 用来固定分类规则。
+#[cfg(test)]
 pub fn mode_for_window(
     cls: Option<(String, String)>,
     title: Option<&str>,
